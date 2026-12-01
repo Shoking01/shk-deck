@@ -759,6 +759,46 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// seconds. It is also the ceiling that keeps the shift from overflowing.
 const MAX_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
+/// How long to wait before asking again when the deck is simply **not on the
+/// bus**.
+///
+/// An absent deck is not a failure anything must be protected from: the attempt
+/// gives up after `ABSENT_GRACE` (500 ms) having opened no handle and sent no
+/// report. The exponential backoff exists for the other case — a deck that is
+/// *present* and refuses a report — where every rejected report extends the
+/// halt. Absence keeps this flat delay instead, so the number the person is
+/// waiting on stops being the thing that grows.
+const ABSENT_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
+/// How often a run of absences repeats in the log.
+///
+/// The short delay above would otherwise write two lines every few seconds for
+/// as long as the deck is unplugged — tens of thousands a day, burying every
+/// line that matters. The poll is fast; the log is not.
+const ABSENT_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How long to wait before the next attempt, given why the last one failed.
+///
+/// The first failure waits [`RETRY_INTERVAL`], and every failure after it
+/// doubles the wait, up to [`MAX_RETRY_INTERVAL`]. The shift is clamped before
+/// it is applied so a long absence cannot overflow it.
+///
+/// `absent` is the one exception, and it is not a heuristic: an absent deck
+/// has had no handle opened and no report sent, so the two things the backoff
+/// protects — a deck mid-boot, and an endpoint that halts a little further with
+/// every rejected report — are both untouched. The wait there is flat, because
+/// the only cost of asking quickly is one enumeration on the connector thread,
+/// and the only cost of asking slowly is the person waiting.
+fn retry_delay_for(attempts: u32, absent: bool) -> Duration {
+    if absent {
+        return ABSENT_RETRY_INTERVAL;
+    }
+    let doublings = attempts.saturating_sub(1).min(5);
+    RETRY_INTERVAL
+        .saturating_mul(1u32 << doublings)
+        .min(MAX_RETRY_INTERVAL)
+}
+
 /// How long a connection must last before it counts as the deck working.
 ///
 /// The deck re-enumerates one to three seconds after it is powered: a start at
@@ -781,6 +821,82 @@ enum Attempt {
         generation: u64,
         error: provider::ConnectError,
     },
+}
+
+/// Puts a deck's profiles on the one called `default`.
+///
+/// A launch always begins on that profile, whatever the file last remembered:
+/// the deck is a control surface, and one that comes up running a different set
+/// of keys than it did last time is a surface the person has to read before
+/// using it.
+///
+/// Returns whether the store had such a profile. A store whose `default` was
+/// renamed keeps what it remembered, because inventing a profile is worse than
+/// an unfamiliar start.
+/// The profile a launch starts on, chosen from the names a deck has.
+///
+/// The templates call it `default`, but a profile can be renamed, and the name
+/// a person typed is theirs: a deck holding `Default` means that profile. So an
+/// exact match is tried first — a store that somehow has both is never
+/// ambiguous — and only then does the match ignore case.
+///
+/// Returns `None` when the deck has no such profile. Nothing else is ever
+/// picked in its place: a wrong profile is worse than an unfamiliar start.
+fn default_profile_name<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let names: Vec<&'a str> = names.into_iter().collect();
+    names
+        .iter()
+        .find(|name| **name == "default")
+        .copied()
+        .or_else(|| {
+            names
+                .iter()
+                .find(|name| name.eq_ignore_ascii_case("default"))
+                .copied()
+        })
+}
+
+fn start_on_default(store: &mut ss550_engine::ProfileStore) -> bool {
+    let chosen = default_profile_name(store.names()).map(str::to_string);
+    match chosen {
+        Some(name) => store.activate(&name).is_ok(),
+        None => false,
+    }
+}
+
+/// The profile a connection must keep, decided by the deck it belongs to.
+///
+/// `store_deck` is the deck the store in memory was loaded for, and `deck_key`
+/// the one that just answered. Only the same deck keeps its profile: another
+/// deck reads its own file, and inheriting this one's choice would show a
+/// profile that deck does not have in front of the person.
+fn carrying_profile<'a>(
+    store_deck: Option<&str>,
+    deck_key: &str,
+    active: Option<&'a str>,
+) -> Option<&'a str> {
+    match store_deck {
+        Some(key) if key == deck_key => active,
+        _ => None,
+    }
+}
+
+/// Puts a deck back on the profile it was running when it went away.
+///
+/// `chosen` is the profile the window had active on this deck before the
+/// file was read. The store is the file's, which holds the last profile
+/// *saved* — a launch or a switch changes what runs without writing it — so a
+/// reconnect that took the file's word for it would put a profile the person
+/// left minutes ago back in front of them.
+///
+/// Returns whether the store had such a profile. One that no longer exists
+/// keeps what the file remembered: inventing a profile is worse than an
+/// unfamiliar start.
+fn keep_running_profile(store: &mut ss550_engine::ProfileStore, chosen: Option<&str>) -> bool {
+    match chosen {
+        Some(name) if store.names().contains(&name) => store.activate(name).is_ok(),
+        _ => false,
+    }
 }
 
 /// Where the deck was found last time, so the next start can go straight to it.
@@ -907,6 +1023,9 @@ struct Controller {
     heartbeat_writes: u32,
     /// When the last proof-of-life line was written.
     heartbeat_reported_at: Instant,
+    /// When a run of "the deck is not on the bus" last wrote its line, so the
+    /// fast poll never becomes a fast log.
+    absent_logged_at: Instant,
     /// When the current connection was adopted, while there is one.
     ///
     /// What decides whether a disconnect starts the backoff over: a deck that
@@ -1021,6 +1140,20 @@ struct Controller {
     wedged: bool,
     /// Profile management for this deck.
     profile_store: ss550_engine::ProfileStore,
+    /// Which deck `profile_store` belongs to.
+    ///
+    /// A reconnect reloads the profile file, because the file is the only
+    /// truth about a deck that went away. This key is what tells that reload
+    /// whether the store in memory belongs to the deck that just answered:
+    /// the same deck keeps the profile it was running, and a different one
+    /// reads its own instead of inheriting this one's.
+    profile_deck_key: Option<String>,
+    /// Whether the launch has yet to pick its starting profile.
+    ///
+    /// Consumed by the first connection that gets past the preflight, so the
+    /// deck starts on `default` when the app does — and not every time the deck
+    /// re-enumerates under a session the person is already using.
+    starts_on_default: bool,
     /// The pictures a key can show.
     assets: ss550_engine::AssetLibrary,
     /// The picture dialog, while one is open.
@@ -1429,6 +1562,7 @@ impl Controller {
             heartbeat_blocked: None,
             heartbeat_writes: 0,
             heartbeat_reported_at: Instant::now(),
+            absent_logged_at: Instant::now(),
             connected_at: None,
             reconnect_at: Instant::now(),
             store,
@@ -1465,6 +1599,8 @@ impl Controller {
             blind,
             wedged: false,
             profile_store: ss550_engine::ProfileStore::new(),
+            profile_deck_key: None,
+            starts_on_default: true,
             assets: ss550_engine::AssetLibrary::at_config_dir(&ss550_engine::config_dir()),
             picture: PictureDialog::default(),
             previews: BTreeMap::new(),
@@ -1541,30 +1677,38 @@ impl Controller {
                     }
                     self.pending = false;
                     let message = error.to_string();
+                    // "There is no deck" and "the deck refused" are different
+                    // failures and must not share a retry cadence. Absence
+                    // opens nothing and sends nothing, so it is asked again on
+                    // the short flat delay; a present deck that refused is the
+                    // case the backoff protects, because a rejected report
+                    // extends the halt.
+                    let absent = matches!(&error, provider::ConnectError::NotFound(_));
 
-                    // Every failed attempt backs off, so a deck that stays
-                    // unplugged is polled once a minute, not twice a second.
-                    self.schedule_retry();
-                    let delay = self.retry_delay().as_secs();
+                    self.schedule_retry(absent);
+                    let delay = retry_delay_for(self.attempts, absent).as_secs();
                     // The sentence on screen is replaced by the next attempt;
                     // this line is what a start that never connected leaves
-                    // behind.
-                    diagnostics::record(&format!(
-                        "connect failed: {message} — retrying in {delay} s (attempt {})",
-                        self.attempts
-                    ));
+                    // behind. The poll is fast, so the line is not: a deck left
+                    // unplugged for a day must not bury everything else.
+                    if !absent || self.absent_logged_at.elapsed() >= ABSENT_LOG_INTERVAL {
+                        if absent {
+                            self.absent_logged_at = Instant::now();
+                        }
+                        diagnostics::record(&format!(
+                            "connect failed: {message} — retrying in {delay} s (attempt {})",
+                            self.attempts
+                        ));
+                    }
 
                     match error {
                         provider::ConnectError::NotFound(_) => {
                             // The deck is simply not there. This is not a
                             // failure: the app keeps looking for it.
                             self.link = Link::Waiting;
-                            self.note = format!(
-                                "{message} — the deck is not on the bus. \
-                                 Retrying in {delay} s (attempt {}).",
-                                self.attempts
-                            )
-                            .into();
+                            self.note =
+                                format!("{message} — the deck is not on the bus. Still looking.")
+                                    .into();
                         }
                         provider::ConnectError::Other(_) => {
                             self.link = Link::Lost;
@@ -1612,12 +1756,26 @@ impl Controller {
             load_recents_at(&ss550_engine::recents_path_for(session.key()));
         note = join_notes(note, recents_note);
 
-        // Load profiles for this deck
+        // Load profiles for this deck. The file is the truth for a deck this
+        // session has not seen, but a reconnect is not a new start: the deck
+        // drops off the bus on its own, and the profile in front of the
+        // window must be the one that comes back. The file remembers the last
+        // profile *saved*, which is not the same thing as the one running —
+        // a launch or a switch changes what runs without writing the file —
+        // so the store already in memory wins when the deck that answered is
+        // the deck it belongs to.
         let deck_key = session.key().to_string();
         let config_dir = ss550_engine::config_dir();
+        let running_choice = carrying_profile(
+            self.profile_deck_key.as_deref(),
+            &deck_key,
+            self.profile_store.active_name(),
+        )
+        .map(str::to_string);
         let loaded_store = ss550_engine::ProfileStore::load(&deck_key, &config_dir)
             .unwrap_or_else(|_| ss550_engine::ProfileStore::new());
         self.profile_store = loaded_store;
+        self.profile_deck_key = Some(deck_key.clone());
 
         self.store = store;
         self.store_path = Some(path);
@@ -1670,6 +1828,39 @@ impl Controller {
                         )),
                     );
                 }
+            }
+        }
+
+        // After the migration on purpose: the legacy-bindings migration
+        // belongs to the profile the file remembered, which is what it was
+        // written for. Only then does the deck get back the profile it was
+        // actually running.
+        if let Some(chosen) = running_choice {
+            if keep_running_profile(&mut self.profile_store, Some(&chosen)) {
+                diagnostics::record(&format!("reconnected on the profile named {chosen}"));
+            } else {
+                diagnostics::record(&format!(
+                    "the profile {chosen} is no longer on this deck: keeping {}",
+                    self.profile_store.active_name().unwrap_or("none")
+                ));
+            }
+        }
+
+        // A launch begins on `default`, and only a launch: the deck
+        // re-enumerates on its own, so a reconnect that threw away the profile
+        // the person chose five minutes ago would be a new bug, not a feature.
+        // This sits after the legacy-bindings migration on purpose — that
+        // migration belongs to the profile the file remembered, and moving it
+        // here would quietly copy an old bindings file into `default`.
+        if std::mem::take(&mut self.starts_on_default) {
+            let remembered = self.profile_store.active_name().map(str::to_string);
+            if start_on_default(&mut self.profile_store) {
+                diagnostics::record("starting on the profile named default");
+            } else {
+                diagnostics::record(&format!(
+                    "no profile named default: keeping {}",
+                    remembered.as_deref().unwrap_or("none")
+                ));
             }
         }
 
@@ -2077,16 +2268,9 @@ impl Controller {
         }
     }
 
-    /// How long to wait before the next attempt.
-    ///
-    /// The first failure waits [`RETRY_INTERVAL`], and every failure after it
-    /// doubles the wait, up to [`MAX_RETRY_INTERVAL`]. The shift is clamped
-    /// before it is applied so a long absence cannot overflow it.
-    fn retry_delay(&self) -> Duration {
-        let doublings = self.attempts.saturating_sub(1).min(5);
-        RETRY_INTERVAL
-            .saturating_mul(1u32 << doublings)
-            .min(MAX_RETRY_INTERVAL)
+    /// How long to wait before the next attempt, for this kind of failure.
+    fn retry_delay(&self, absent: bool) -> Duration {
+        retry_delay_for(self.attempts, absent)
     }
 
     /// Counts one failure and postpones the next attempt by the backoff.
@@ -2101,12 +2285,12 @@ impl Controller {
     /// into a three-second loop that never gave the deck the quiet it needs to
     /// finish booting. A deck that worked for a while and then went away is a new
     /// event, and starts over.
-    fn schedule_retry(&mut self) {
+    fn schedule_retry(&mut self, absent: bool) {
         self.attempts = match self.connected_at.take() {
             Some(at) if at.elapsed() >= STABLE_CONNECTION => 1,
             _ => self.attempts.saturating_add(1),
         };
-        self.reconnect_at = Instant::now() + self.retry_delay();
+        self.reconnect_at = Instant::now() + retry_delay_for(self.attempts, absent);
     }
 
     /// Queues one connection attempt for the worker.
@@ -2998,19 +3182,23 @@ impl Controller {
     /// stalls on that walk takes the rest of the bus down with it.
     fn handle_disconnect(&mut self, reason: Option<&str>) {
         self.drop_deck();
-        self.schedule_retry();
+        // Not an absence: the deck was here and its handle died, which is the
+        // deck re-enumerating under us. This is exactly the case that keeps the
+        // backoff — a deck mid-boot needs the quiet, and asking again every two
+        // seconds is what used to land in the boot's intermediate appearance.
+        self.schedule_retry(false);
 
         self.note = format!(
             "Connection lost: {}. Retrying in {}s (attempt {}).",
             reason.unwrap_or("the deck is no longer answering"),
-            self.retry_delay().as_secs(),
+            self.retry_delay(false).as_secs(),
             self.attempts
         )
         .into();
         diagnostics::record(&format!(
             "disconnected: {} — retrying in {} s (attempt {})",
             reason.unwrap_or("no reason given"),
-            self.retry_delay().as_secs(),
+            self.retry_delay(false).as_secs(),
             self.attempts
         ));
     }
@@ -4942,14 +5130,128 @@ mod tests {
         write_deck_path_at, Link, NavOutcome, PaintContext, PaintMiss, PickOutcome, PictureDialog,
         Slot, Tile,
     };
-    use ss550_engine::{Action, AssetLibrary, AssetName, Recents};
+    use super::{
+        carrying_profile, default_profile_name, keep_running_profile, retry_delay_for,
+        start_on_default, ABSENT_RETRY_INTERVAL, MAX_RETRY_INTERVAL, RETRY_INTERVAL,
+    };
+    use ss550_engine::{Action, AssetLibrary, AssetName, ProfileStore, Recents};
     use ss550_plugin_api::{CellId, PluginId, Reading};
     use ss550_plugins::Samples;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     fn cell(id: &str) -> CellId {
         CellId::parse(id).expect("a usable cell id")
+    }
+
+    #[test]
+    fn the_starting_profile_is_named_default_case_apart() {
+        // The templates ship `default`; a deck whose profiles were renamed
+        // holds `Default`, and that is the one the person means.
+        assert_eq!(
+            default_profile_name(["Gaming", "Default", "work"]),
+            Some("Default")
+        );
+
+        // An exact match wins when a store somehow has both, so the choice is
+        // never ambiguous.
+        assert_eq!(
+            default_profile_name(["Default", "default"]),
+            Some("default")
+        );
+
+        // Nothing to match is not a reason to pick something else.
+        assert_eq!(default_profile_name(["Gaming", "work"]), None);
+        assert_eq!(default_profile_name(std::iter::empty()), None);
+    }
+
+    #[test]
+    fn a_launch_starts_on_the_profile_named_default() {
+        // The deck remembers which profile it was left on. A launch ignores
+        // that on purpose: the person sits down to a known surface, not to
+        // whichever set of keys was last in use.
+        let mut store = ProfileStore::new();
+        store.activate("gaming").expect("the template profile");
+        assert_eq!(store.active_name(), Some("gaming"));
+
+        assert!(start_on_default(&mut store));
+        assert_eq!(store.active_name(), Some("default"));
+
+        // A store with no profile by that name keeps what it remembered, and is
+        // never repointed at some other profile: a renamed default is not a
+        // reason to guess.
+        let mut renamed = ProfileStore::default();
+        assert!(!start_on_default(&mut renamed));
+        assert_eq!(renamed.active_name(), None);
+    }
+
+    #[test]
+    fn only_the_same_deck_keeps_the_profile_it_was_running() {
+        // A reconnect reloads the profile file because the deck may have been
+        // gone for minutes. The store in memory belongs to a deck, and only
+        // that deck's own answer keeps its choice: a different deck reads its
+        // own file, and a deck never seen before has nothing to keep.
+        assert_eq!(
+            carrying_profile(Some("deck-a"), "deck-a", Some("Default")),
+            Some("Default")
+        );
+        assert_eq!(
+            carrying_profile(Some("deck-a"), "deck-b", Some("Default")),
+            None
+        );
+        assert_eq!(carrying_profile(None, "deck-a", Some("Default")), None);
+        assert_eq!(carrying_profile(Some("deck-a"), "deck-a", None), None);
+    }
+
+    #[test]
+    fn a_reconnect_keeps_the_profile_the_deck_was_running() {
+        // The file remembers the last profile *saved*. A launch and a switch
+        // both change what runs without writing it, so the file is behind as
+        // soon as either happens — and a reconnect that re-read it would put
+        // the remembered profile back on the deck.
+        let mut store = ProfileStore::new();
+        store.activate("gaming").expect("the template profile");
+
+        assert!(keep_running_profile(&mut store, Some("default")));
+        assert_eq!(store.active_name(), Some("default"));
+
+        // Nothing was running yet: the file's own answer stands.
+        assert!(!keep_running_profile(&mut store, None));
+        assert_eq!(store.active_name(), Some("default"));
+
+        // A profile the deck no longer has is not invented, and not replaced
+        // by some other one.
+        assert!(!keep_running_profile(&mut store, Some("streaming")));
+        assert_eq!(store.active_name(), Some("default"));
+    }
+
+    #[test]
+    fn an_absent_deck_is_asked_again_on_a_short_flat_delay() {
+        // No deck on the bus: the attempt opens no handle and sends no report,
+        // so there is nothing a fast poll can damage, and the wait must not
+        // grow. This is the whole point — the person is standing at the desk
+        // waiting for the keys to light up.
+        for attempts in 1..=40u32 {
+            assert_eq!(
+                retry_delay_for(attempts, true),
+                ABSENT_RETRY_INTERVAL,
+                "absence at attempt {attempts}"
+            );
+        }
+
+        // A deck that is *present* and refuses a report keeps the backoff:
+        // each rejected report extends the halt, so hammering it is the one
+        // thing that makes it worse.
+        assert_eq!(retry_delay_for(1, false), RETRY_INTERVAL);
+        assert_eq!(retry_delay_for(2, false), Duration::from_secs(4));
+        assert_eq!(retry_delay_for(6, false), MAX_RETRY_INTERVAL);
+        assert_eq!(retry_delay_for(99, false), MAX_RETRY_INTERVAL);
+
+        // The gap this closes, as the thing that used to happen: by the sixth
+        // failure the wait was a minute, and a deck that came back was noticed
+        // up to sixty-three seconds later.
+        assert!(retry_delay_for(6, true) < retry_delay_for(6, false));
     }
 
     #[test]

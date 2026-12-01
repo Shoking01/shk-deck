@@ -99,10 +99,29 @@ if ($CreateShortcut) {
 # `-ArgumentList` refuses an empty array on Windows PowerShell 5.1, so the two
 # shapes are stated instead of built into a list that may be empty.
 if (-not $SkipLaunch) {
-    if ($Hidden) {
-        Start-Process -FilePath $InstallFile -ArgumentList "--hidden" -WorkingDirectory $InstallDir
+    # A controller that starts and then dies leaves the machine with no
+    # controller at all, and nothing on screen says so: the only trace is a
+    # `started` line in the log with no `quit` after it. Watching the process
+    # for a few seconds turns that into a message, and one retry is what makes
+    # it survivable.
+    $started = if ($Hidden) {
+        Start-Process -FilePath $InstallFile -ArgumentList "--hidden" -WorkingDirectory $InstallDir -PassThru
     } else {
-        Start-Process -FilePath $InstallFile -WorkingDirectory $InstallDir
+        Start-Process -FilePath $InstallFile -WorkingDirectory $InstallDir -PassThru
+    }
+    Start-Sleep -Seconds 6
+    if ($started.HasExited) {
+        Write-Warning "The controller exited right after starting (exit code $($started.ExitCode)); starting it again."
+        $started = if ($Hidden) {
+            Start-Process -FilePath $InstallFile -ArgumentList "--hidden" -WorkingDirectory $InstallDir -PassThru
+        } else {
+            Start-Process -FilePath $InstallFile -WorkingDirectory $InstallDir -PassThru
+        }
+        Start-Sleep -Seconds 6
+        if ($started.HasExited) {
+            Write-ErrorLine "The controller keeps exiting right after starting (exit code $($started.ExitCode)). It is not running."
+            exit 1
+        }
     }
     Write-Success "Started the installed copy"
 }
