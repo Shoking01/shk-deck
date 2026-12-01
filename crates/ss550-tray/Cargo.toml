@@ -29,7 +29,7 @@ ss550-engine = { path = "../ss550-engine" }
 # builds a hidden window and needs `Win32_UI_WindowsAndMessaging`; every other
 # platform gets the `Unsupported` stub in `tray::other_platform`, so the whole
 # dependency stays out of those builds.
-tray-icon = "0.26"
+tray-icon = "0.27"
 # The logon entry lives in HKCU. `winreg` refuses to compile anywhere else,
 # which is the correct signal: the whole feature is Windows-only, and the
 # non-Windows stubs in `autostart` return `TrayError::Unsupported`.
