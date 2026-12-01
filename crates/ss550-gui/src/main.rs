@@ -823,6 +823,82 @@ enum Attempt {
     },
 }
 
+/// Puts a deck's profiles on the one called `default`.
+///
+/// A launch always begins on that profile, whatever the file last remembered:
+/// the deck is a control surface, and one that comes up running a different set
+/// of keys than it did last time is a surface the person has to read before
+/// using it.
+///
+/// Returns whether the store had such a profile. A store whose `default` was
+/// renamed keeps what it remembered, because inventing a profile is worse than
+/// an unfamiliar start.
+/// The profile a launch starts on, chosen from the names a deck has.
+///
+/// The templates call it `default`, but a profile can be renamed, and the name
+/// a person typed is theirs: a deck holding `Default` means that profile. So an
+/// exact match is tried first — a store that somehow has both is never
+/// ambiguous — and only then does the match ignore case.
+///
+/// Returns `None` when the deck has no such profile. Nothing else is ever
+/// picked in its place: a wrong profile is worse than an unfamiliar start.
+fn default_profile_name<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let names: Vec<&'a str> = names.into_iter().collect();
+    names
+        .iter()
+        .find(|name| **name == "default")
+        .copied()
+        .or_else(|| {
+            names
+                .iter()
+                .find(|name| name.eq_ignore_ascii_case("default"))
+                .copied()
+        })
+}
+
+fn start_on_default(store: &mut ss550_engine::ProfileStore) -> bool {
+    let chosen = default_profile_name(store.names()).map(str::to_string);
+    match chosen {
+        Some(name) => store.activate(&name).is_ok(),
+        None => false,
+    }
+}
+
+/// The profile a connection must keep, decided by the deck it belongs to.
+///
+/// `store_deck` is the deck the store in memory was loaded for, and `deck_key`
+/// the one that just answered. Only the same deck keeps its profile: another
+/// deck reads its own file, and inheriting this one's choice would show a
+/// profile that deck does not have in front of the person.
+fn carrying_profile<'a>(
+    store_deck: Option<&str>,
+    deck_key: &str,
+    active: Option<&'a str>,
+) -> Option<&'a str> {
+    match store_deck {
+        Some(key) if key == deck_key => active,
+        _ => None,
+    }
+}
+
+/// Puts a deck back on the profile it was running when it went away.
+///
+/// `chosen` is the profile the window had active on this deck before the
+/// file was read. The store is the file's, which holds the last profile
+/// *saved* — a launch or a switch changes what runs without writing it — so a
+/// reconnect that took the file's word for it would put a profile the person
+/// left minutes ago back in front of them.
+///
+/// Returns whether the store had such a profile. One that no longer exists
+/// keeps what the file remembered: inventing a profile is worse than an
+/// unfamiliar start.
+fn keep_running_profile(store: &mut ss550_engine::ProfileStore, chosen: Option<&str>) -> bool {
+    match chosen {
+        Some(name) if store.names().contains(&name) => store.activate(name).is_ok(),
+        _ => false,
+    }
+}
+
 /// Where the deck was found last time, so the next start can go straight to it.
 ///
 /// One line in the app's own configuration folder. It is a hint, not a fact: a
@@ -1064,6 +1140,20 @@ struct Controller {
     wedged: bool,
     /// Profile management for this deck.
     profile_store: ss550_engine::ProfileStore,
+    /// Which deck `profile_store` belongs to.
+    ///
+    /// A reconnect reloads the profile file, because the file is the only
+    /// truth about a deck that went away. This key is what tells that reload
+    /// whether the store in memory belongs to the deck that just answered:
+    /// the same deck keeps the profile it was running, and a different one
+    /// reads its own instead of inheriting this one's.
+    profile_deck_key: Option<String>,
+    /// Whether the launch has yet to pick its starting profile.
+    ///
+    /// Consumed by the first connection that gets past the preflight, so the
+    /// deck starts on `default` when the app does — and not every time the deck
+    /// re-enumerates under a session the person is already using.
+    starts_on_default: bool,
     /// The pictures a key can show.
     assets: ss550_engine::AssetLibrary,
     /// The picture dialog, while one is open.
@@ -1509,6 +1599,8 @@ impl Controller {
             blind,
             wedged: false,
             profile_store: ss550_engine::ProfileStore::new(),
+            profile_deck_key: None,
+            starts_on_default: true,
             assets: ss550_engine::AssetLibrary::at_config_dir(&ss550_engine::config_dir()),
             picture: PictureDialog::default(),
             previews: BTreeMap::new(),
@@ -1664,12 +1756,26 @@ impl Controller {
             load_recents_at(&ss550_engine::recents_path_for(session.key()));
         note = join_notes(note, recents_note);
 
-        // Load profiles for this deck
+        // Load profiles for this deck. The file is the truth for a deck this
+        // session has not seen, but a reconnect is not a new start: the deck
+        // drops off the bus on its own, and the profile in front of the
+        // window must be the one that comes back. The file remembers the last
+        // profile *saved*, which is not the same thing as the one running —
+        // a launch or a switch changes what runs without writing the file —
+        // so the store already in memory wins when the deck that answered is
+        // the deck it belongs to.
         let deck_key = session.key().to_string();
         let config_dir = ss550_engine::config_dir();
+        let running_choice = carrying_profile(
+            self.profile_deck_key.as_deref(),
+            &deck_key,
+            self.profile_store.active_name(),
+        )
+        .map(str::to_string);
         let loaded_store = ss550_engine::ProfileStore::load(&deck_key, &config_dir)
             .unwrap_or_else(|_| ss550_engine::ProfileStore::new());
         self.profile_store = loaded_store;
+        self.profile_deck_key = Some(deck_key.clone());
 
         self.store = store;
         self.store_path = Some(path);
@@ -1722,6 +1828,39 @@ impl Controller {
                         )),
                     );
                 }
+            }
+        }
+
+        // After the migration on purpose: the legacy-bindings migration
+        // belongs to the profile the file remembered, which is what it was
+        // written for. Only then does the deck get back the profile it was
+        // actually running.
+        if let Some(chosen) = running_choice {
+            if keep_running_profile(&mut self.profile_store, Some(&chosen)) {
+                diagnostics::record(&format!("reconnected on the profile named {chosen}"));
+            } else {
+                diagnostics::record(&format!(
+                    "the profile {chosen} is no longer on this deck: keeping {}",
+                    self.profile_store.active_name().unwrap_or("none")
+                ));
+            }
+        }
+
+        // A launch begins on `default`, and only a launch: the deck
+        // re-enumerates on its own, so a reconnect that threw away the profile
+        // the person chose five minutes ago would be a new bug, not a feature.
+        // This sits after the legacy-bindings migration on purpose — that
+        // migration belongs to the profile the file remembered, and moving it
+        // here would quietly copy an old bindings file into `default`.
+        if std::mem::take(&mut self.starts_on_default) {
+            let remembered = self.profile_store.active_name().map(str::to_string);
+            if start_on_default(&mut self.profile_store) {
+                diagnostics::record("starting on the profile named default");
+            } else {
+                diagnostics::record(&format!(
+                    "no profile named default: keeping {}",
+                    remembered.as_deref().unwrap_or("none")
+                ));
             }
         }
 
@@ -4992,9 +5131,10 @@ mod tests {
         Slot, Tile,
     };
     use super::{
-        retry_delay_for, ABSENT_RETRY_INTERVAL, MAX_RETRY_INTERVAL, RETRY_INTERVAL,
+        carrying_profile, default_profile_name, keep_running_profile, retry_delay_for,
+        start_on_default, ABSENT_RETRY_INTERVAL, MAX_RETRY_INTERVAL, RETRY_INTERVAL,
     };
-    use ss550_engine::{Action, AssetLibrary, AssetName, Recents};
+    use ss550_engine::{Action, AssetLibrary, AssetName, ProfileStore, Recents};
     use ss550_plugin_api::{CellId, PluginId, Reading};
     use ss550_plugins::Samples;
     use std::path::PathBuf;
@@ -5003,6 +5143,87 @@ mod tests {
 
     fn cell(id: &str) -> CellId {
         CellId::parse(id).expect("a usable cell id")
+    }
+
+    #[test]
+    fn the_starting_profile_is_named_default_case_apart() {
+        // The templates ship `default`; a deck whose profiles were renamed
+        // holds `Default`, and that is the one the person means.
+        assert_eq!(
+            default_profile_name(["Gaming", "Default", "work"]),
+            Some("Default")
+        );
+
+        // An exact match wins when a store somehow has both, so the choice is
+        // never ambiguous.
+        assert_eq!(
+            default_profile_name(["Default", "default"]),
+            Some("default")
+        );
+
+        // Nothing to match is not a reason to pick something else.
+        assert_eq!(default_profile_name(["Gaming", "work"]), None);
+        assert_eq!(default_profile_name(std::iter::empty()), None);
+    }
+
+    #[test]
+    fn a_launch_starts_on_the_profile_named_default() {
+        // The deck remembers which profile it was left on. A launch ignores
+        // that on purpose: the person sits down to a known surface, not to
+        // whichever set of keys was last in use.
+        let mut store = ProfileStore::new();
+        store.activate("gaming").expect("the template profile");
+        assert_eq!(store.active_name(), Some("gaming"));
+
+        assert!(start_on_default(&mut store));
+        assert_eq!(store.active_name(), Some("default"));
+
+        // A store with no profile by that name keeps what it remembered, and is
+        // never repointed at some other profile: a renamed default is not a
+        // reason to guess.
+        let mut renamed = ProfileStore::default();
+        assert!(!start_on_default(&mut renamed));
+        assert_eq!(renamed.active_name(), None);
+    }
+
+    #[test]
+    fn only_the_same_deck_keeps_the_profile_it_was_running() {
+        // A reconnect reloads the profile file because the deck may have been
+        // gone for minutes. The store in memory belongs to a deck, and only
+        // that deck's own answer keeps its choice: a different deck reads its
+        // own file, and a deck never seen before has nothing to keep.
+        assert_eq!(
+            carrying_profile(Some("deck-a"), "deck-a", Some("Default")),
+            Some("Default")
+        );
+        assert_eq!(
+            carrying_profile(Some("deck-a"), "deck-b", Some("Default")),
+            None
+        );
+        assert_eq!(carrying_profile(None, "deck-a", Some("Default")), None);
+        assert_eq!(carrying_profile(Some("deck-a"), "deck-a", None), None);
+    }
+
+    #[test]
+    fn a_reconnect_keeps_the_profile_the_deck_was_running() {
+        // The file remembers the last profile *saved*. A launch and a switch
+        // both change what runs without writing it, so the file is behind as
+        // soon as either happens — and a reconnect that re-read it would put
+        // the remembered profile back on the deck.
+        let mut store = ProfileStore::new();
+        store.activate("gaming").expect("the template profile");
+
+        assert!(keep_running_profile(&mut store, Some("default")));
+        assert_eq!(store.active_name(), Some("default"));
+
+        // Nothing was running yet: the file's own answer stands.
+        assert!(!keep_running_profile(&mut store, None));
+        assert_eq!(store.active_name(), Some("default"));
+
+        // A profile the deck no longer has is not invented, and not replaced
+        // by some other one.
+        assert!(!keep_running_profile(&mut store, Some("streaming")));
+        assert_eq!(store.active_name(), Some("default"));
     }
 
     #[test]

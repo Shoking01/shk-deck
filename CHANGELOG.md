@@ -7,6 +7,33 @@ messages; the file below is a human summary, not a substitute for
 
 ## Unreleased
 
+### Fixed - a reconnect kept the profile the file remembered, not the one that was running
+
+The launch picked `default`, and the first deck dropout after it put the deck
+back on whichever profile the file last **saved** — every reconnect reloads the
+profile file, and a launch or a switch changes what runs without writing it.
+Since the deck drops off the bus on its own, the launch choice lasted only until
+the first dropout. A reconnect now keeps the profile the window was running, as
+long as the deck that answered is the deck the store belongs to; a different
+deck still reads its own file, and a profile that no longer exists is not
+invented. Pinned by `only_the_same_deck_keeps_the_profile_it_was_running` and
+`a_reconnect_keeps_the_profile_the_deck_was_running`.
+
+### Changed - a launch always starts the deck on the profile called `default`
+
+The deck used to come up on whichever profile was last active, which is the one
+fact about it the person could not predict without reading the window first. A
+launch now puts the profile it calls `default` in front, once per launch and not
+per connection: the deck re-enumerates on its own, and a reconnect must not throw
+away the profile chosen five minutes earlier. The name is matched exactly first
+and then ignoring case, so a deck whose profiles were renamed still finds the
+one it calls `Default`; a deck with no such profile keeps what it remembered
+rather than being repointed at a guess. The legacy-bindings migration still runs
+against the profile the file remembered, so an old bindings file is never copied
+into `default` by this. Pinned by
+`the_starting_profile_is_named_default_case_apart` and
+`a_launch_starts_on_the_profile_named_default`.
+
 ### Changed - a deck that is simply unplugged is looked for every two seconds
 
 One retry cadence was serving two different failures. A deck that is **not on
