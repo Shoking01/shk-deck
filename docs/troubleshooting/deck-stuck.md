@@ -511,6 +511,17 @@ with **one** drop, which reconnected on its own in fifteen seconds. That drop is
 not explained yet: it happened with the heartbeat writing every two seconds, so
 it is not the idle reset this section is about.
 
+**`heartbeat: 0 writes` is not by itself a silent deck.** The counter moves only
+on the ticks where the state is exactly `Due`. A deck that is painted at least
+once per `DEFAULT_HEARTBEAT_INTERVAL` samples as `RecentWrite` every time, so the
+heartbeat never needs to write and the counter stays at zero while the deck is
+fully fed. A deck that is really not being fed logs a *different* line —
+`heartbeat not writing: Asleep|ImagePending|Unreported` — and logs it on the
+transition instead of on the count. So `heartbeat: 0` **with no `not writing`
+line** means writes are landing. The independent proof is the clock: an unfed
+deck drops off the bus within ~68 s, so a session that stays connected for
+minutes with `0` was fed by something else.
+
 ### 5.3 `connect()` verified against a real boot
 
 The settle rule was tested the hard way: the process was already watching the bus
@@ -544,6 +555,24 @@ is, never that it finished booting.
 
 This is the failure that made every earlier live test betray us — a handle opened
 on an intermediate appearance is stale forever. It no longer is.
+
+### 5.4a How fast the app notices a deck that comes back
+
+Two different failures used to share one retry cadence, and the wrong half of it
+decided how long the person waited:
+
+- **The deck is not on the bus at all.** Nothing is opened and no report is sent,
+  so there is nothing to protect: the offer is repeated every
+  `ABSENT_RETRY_INTERVAL` (2 s, flat) instead of backing off. Once the deck
+  appears, the usual 3 s settle runs and the handle opens.
+- **The deck is present and refused a report.** This keeps the exponential
+  backoff (`RETRY_INTERVAL` doubling to `MAX_RETRY_INTERVAL`, 60 s), because
+  every rejected report extends the halt (§5.6).
+
+Applying the backoff to both is what made a returning deck take up to 63 s to be
+noticed — 60 s of delay plus the settle. The absence line is written at most once
+per `ABSENT_LOG_INTERVAL` (60 s), so a day left unplugged costs a minute of
+lines rather than tens of thousands.
 
 ### 5.3 Hypotheses eliminated by measurement
 

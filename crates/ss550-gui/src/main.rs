@@ -759,6 +759,46 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// seconds. It is also the ceiling that keeps the shift from overflowing.
 const MAX_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
+/// How long to wait before asking again when the deck is simply **not on the
+/// bus**.
+///
+/// An absent deck is not a failure anything must be protected from: the attempt
+/// gives up after `ABSENT_GRACE` (500 ms) having opened no handle and sent no
+/// report. The exponential backoff exists for the other case — a deck that is
+/// *present* and refuses a report — where every rejected report extends the
+/// halt. Absence keeps this flat delay instead, so the number the person is
+/// waiting on stops being the thing that grows.
+const ABSENT_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
+/// How often a run of absences repeats in the log.
+///
+/// The short delay above would otherwise write two lines every few seconds for
+/// as long as the deck is unplugged — tens of thousands a day, burying every
+/// line that matters. The poll is fast; the log is not.
+const ABSENT_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How long to wait before the next attempt, given why the last one failed.
+///
+/// The first failure waits [`RETRY_INTERVAL`], and every failure after it
+/// doubles the wait, up to [`MAX_RETRY_INTERVAL`]. The shift is clamped before
+/// it is applied so a long absence cannot overflow it.
+///
+/// `absent` is the one exception, and it is not a heuristic: an absent deck
+/// has had no handle opened and no report sent, so the two things the backoff
+/// protects — a deck mid-boot, and an endpoint that halts a little further with
+/// every rejected report — are both untouched. The wait there is flat, because
+/// the only cost of asking quickly is one enumeration on the connector thread,
+/// and the only cost of asking slowly is the person waiting.
+fn retry_delay_for(attempts: u32, absent: bool) -> Duration {
+    if absent {
+        return ABSENT_RETRY_INTERVAL;
+    }
+    let doublings = attempts.saturating_sub(1).min(5);
+    RETRY_INTERVAL
+        .saturating_mul(1u32 << doublings)
+        .min(MAX_RETRY_INTERVAL)
+}
+
 /// How long a connection must last before it counts as the deck working.
 ///
 /// The deck re-enumerates one to three seconds after it is powered: a start at
@@ -907,6 +947,9 @@ struct Controller {
     heartbeat_writes: u32,
     /// When the last proof-of-life line was written.
     heartbeat_reported_at: Instant,
+    /// When a run of "the deck is not on the bus" last wrote its line, so the
+    /// fast poll never becomes a fast log.
+    absent_logged_at: Instant,
     /// When the current connection was adopted, while there is one.
     ///
     /// What decides whether a disconnect starts the backoff over: a deck that
@@ -1429,6 +1472,7 @@ impl Controller {
             heartbeat_blocked: None,
             heartbeat_writes: 0,
             heartbeat_reported_at: Instant::now(),
+            absent_logged_at: Instant::now(),
             connected_at: None,
             reconnect_at: Instant::now(),
             store,
@@ -1541,30 +1585,38 @@ impl Controller {
                     }
                     self.pending = false;
                     let message = error.to_string();
+                    // "There is no deck" and "the deck refused" are different
+                    // failures and must not share a retry cadence. Absence
+                    // opens nothing and sends nothing, so it is asked again on
+                    // the short flat delay; a present deck that refused is the
+                    // case the backoff protects, because a rejected report
+                    // extends the halt.
+                    let absent = matches!(&error, provider::ConnectError::NotFound(_));
 
-                    // Every failed attempt backs off, so a deck that stays
-                    // unplugged is polled once a minute, not twice a second.
-                    self.schedule_retry();
-                    let delay = self.retry_delay().as_secs();
+                    self.schedule_retry(absent);
+                    let delay = retry_delay_for(self.attempts, absent).as_secs();
                     // The sentence on screen is replaced by the next attempt;
                     // this line is what a start that never connected leaves
-                    // behind.
-                    diagnostics::record(&format!(
-                        "connect failed: {message} — retrying in {delay} s (attempt {})",
-                        self.attempts
-                    ));
+                    // behind. The poll is fast, so the line is not: a deck left
+                    // unplugged for a day must not bury everything else.
+                    if !absent || self.absent_logged_at.elapsed() >= ABSENT_LOG_INTERVAL {
+                        if absent {
+                            self.absent_logged_at = Instant::now();
+                        }
+                        diagnostics::record(&format!(
+                            "connect failed: {message} — retrying in {delay} s (attempt {})",
+                            self.attempts
+                        ));
+                    }
 
                     match error {
                         provider::ConnectError::NotFound(_) => {
                             // The deck is simply not there. This is not a
                             // failure: the app keeps looking for it.
                             self.link = Link::Waiting;
-                            self.note = format!(
-                                "{message} — the deck is not on the bus. \
-                                 Retrying in {delay} s (attempt {}).",
-                                self.attempts
-                            )
-                            .into();
+                            self.note =
+                                format!("{message} — the deck is not on the bus. Still looking.")
+                                    .into();
                         }
                         provider::ConnectError::Other(_) => {
                             self.link = Link::Lost;
@@ -2077,16 +2129,9 @@ impl Controller {
         }
     }
 
-    /// How long to wait before the next attempt.
-    ///
-    /// The first failure waits [`RETRY_INTERVAL`], and every failure after it
-    /// doubles the wait, up to [`MAX_RETRY_INTERVAL`]. The shift is clamped
-    /// before it is applied so a long absence cannot overflow it.
-    fn retry_delay(&self) -> Duration {
-        let doublings = self.attempts.saturating_sub(1).min(5);
-        RETRY_INTERVAL
-            .saturating_mul(1u32 << doublings)
-            .min(MAX_RETRY_INTERVAL)
+    /// How long to wait before the next attempt, for this kind of failure.
+    fn retry_delay(&self, absent: bool) -> Duration {
+        retry_delay_for(self.attempts, absent)
     }
 
     /// Counts one failure and postpones the next attempt by the backoff.
@@ -2101,12 +2146,12 @@ impl Controller {
     /// into a three-second loop that never gave the deck the quiet it needs to
     /// finish booting. A deck that worked for a while and then went away is a new
     /// event, and starts over.
-    fn schedule_retry(&mut self) {
+    fn schedule_retry(&mut self, absent: bool) {
         self.attempts = match self.connected_at.take() {
             Some(at) if at.elapsed() >= STABLE_CONNECTION => 1,
             _ => self.attempts.saturating_add(1),
         };
-        self.reconnect_at = Instant::now() + self.retry_delay();
+        self.reconnect_at = Instant::now() + retry_delay_for(self.attempts, absent);
     }
 
     /// Queues one connection attempt for the worker.
@@ -2998,19 +3043,23 @@ impl Controller {
     /// stalls on that walk takes the rest of the bus down with it.
     fn handle_disconnect(&mut self, reason: Option<&str>) {
         self.drop_deck();
-        self.schedule_retry();
+        // Not an absence: the deck was here and its handle died, which is the
+        // deck re-enumerating under us. This is exactly the case that keeps the
+        // backoff — a deck mid-boot needs the quiet, and asking again every two
+        // seconds is what used to land in the boot's intermediate appearance.
+        self.schedule_retry(false);
 
         self.note = format!(
             "Connection lost: {}. Retrying in {}s (attempt {}).",
             reason.unwrap_or("the deck is no longer answering"),
-            self.retry_delay().as_secs(),
+            self.retry_delay(false).as_secs(),
             self.attempts
         )
         .into();
         diagnostics::record(&format!(
             "disconnected: {} — retrying in {} s (attempt {})",
             reason.unwrap_or("no reason given"),
-            self.retry_delay().as_secs(),
+            self.retry_delay(false).as_secs(),
             self.attempts
         ));
     }
@@ -4942,14 +4991,46 @@ mod tests {
         write_deck_path_at, Link, NavOutcome, PaintContext, PaintMiss, PickOutcome, PictureDialog,
         Slot, Tile,
     };
+    use super::{
+        retry_delay_for, ABSENT_RETRY_INTERVAL, MAX_RETRY_INTERVAL, RETRY_INTERVAL,
+    };
     use ss550_engine::{Action, AssetLibrary, AssetName, Recents};
     use ss550_plugin_api::{CellId, PluginId, Reading};
     use ss550_plugins::Samples;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     fn cell(id: &str) -> CellId {
         CellId::parse(id).expect("a usable cell id")
+    }
+
+    #[test]
+    fn an_absent_deck_is_asked_again_on_a_short_flat_delay() {
+        // No deck on the bus: the attempt opens no handle and sends no report,
+        // so there is nothing a fast poll can damage, and the wait must not
+        // grow. This is the whole point — the person is standing at the desk
+        // waiting for the keys to light up.
+        for attempts in 1..=40u32 {
+            assert_eq!(
+                retry_delay_for(attempts, true),
+                ABSENT_RETRY_INTERVAL,
+                "absence at attempt {attempts}"
+            );
+        }
+
+        // A deck that is *present* and refuses a report keeps the backoff:
+        // each rejected report extends the halt, so hammering it is the one
+        // thing that makes it worse.
+        assert_eq!(retry_delay_for(1, false), RETRY_INTERVAL);
+        assert_eq!(retry_delay_for(2, false), Duration::from_secs(4));
+        assert_eq!(retry_delay_for(6, false), MAX_RETRY_INTERVAL);
+        assert_eq!(retry_delay_for(99, false), MAX_RETRY_INTERVAL);
+
+        // The gap this closes, as the thing that used to happen: by the sixth
+        // failure the wait was a minute, and a deck that came back was noticed
+        // up to sixty-three seconds later.
+        assert!(retry_delay_for(6, true) < retry_delay_for(6, false));
     }
 
     #[test]

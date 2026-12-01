@@ -7,6 +7,19 @@ messages; the file below is a human summary, not a substitute for
 
 ## Unreleased
 
+### Changed - a deck that is simply unplugged is looked for every two seconds
+
+One retry cadence was serving two different failures. A deck that is **not on
+the bus** opens no handle and sends no report, so there was nothing for a
+backoff to protect — yet the wait still doubled to a minute, and a deck that
+came back was noticed up to 63 s later (60 s of delay plus the 3 s settle the
+driver always pays before opening anything). Absence now repeats on a flat 2 s
+delay; a deck that is *present* and refuses a report keeps the exponential
+backoff, because each rejected report extends the halt. The absence line in the
+log is still written only once a minute, so a day left unplugged writes a minute
+of lines rather than tens of thousands. Pinned by
+`an_absent_deck_is_asked_again_on_a_short_flat_delay`, which covers both halves.
+
 ### Added - a key can be dragged into another key's place
 
 Dragging one key of the `Deck` page onto another now **trades their places**.
